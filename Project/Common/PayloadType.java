@@ -21,4 +21,12 @@ public enum PayloadType {
     POINTS, // server syncs a user's points
     GUESS, // Used by client to send guess and server to confirm guess was received
     LETTER, // Used by client to send letter and server to confirm letter was received
+    USERS,
+    HARD_MODE, REMOVE_STRIKE, // ja692 - 12/12/2026 - Ready settings
+    AWAY,
+    PLAYER_AWAY_STATUS,
+    ROUND_SYNC,
+    TIMER_SYNC,
+    HANGMAN_STATE // ja692 - 12/11/2026
+
 }

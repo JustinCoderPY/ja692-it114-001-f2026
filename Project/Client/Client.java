@@ -25,6 +25,19 @@ import Project.Common.TextFX.Color;
 import Project.Common.User;
 import Project.Common.ValidationUtils;
 import Project.Exceptions.ValidationException;
+import java.util.Map;
+import java.util.HashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
+import Project.Client.Interfaces.IClientEvents;
+import Project.Client.Interfaces.IConnectionEvents;
+import Project.Client.Interfaces.IGameFlowEvents;
+import Project.Client.Interfaces.IMessageEvents;
+import Project.Client.Interfaces.IPlayerEvents;
+import Project.Common.HangmanPayload;
+import Project.Client.Interfaces.IHangmanEvents;
+import Project.Client.Interfaces.IGameTimerEvents;
+
 
 /**
  * Multi-client chat client using ObjectInputStream/ObjectOutputStream.
@@ -53,12 +66,121 @@ public enum Client {
     private ConcurrentHashMap<Long, User> knownUsers = new ConcurrentHashMap<>();
     private User myUser = new User(); // this client's User object; set on successful connect when server sends client
     // id
+    private volatile boolean participating;
     private volatile Phase currentGamePhase = Phase.INACTIVE;
     private volatile boolean isLocalValidationEnabled = true;
+    
+    // ja692 - 12/11/2026: Store UI event listeners.
+    private final CopyOnWriteArrayList<IClientEvents> callbacks =
+            new CopyOnWriteArrayList<>();
+
+    /** ja692 - 12/11/2026: Register UI listeners. */
+    public void registerCallback(IClientEvents callback) {
+        callbacks.addIfAbsent(callback);
+    }
+
+    /** ja692- 12/11/2026, returns local playera server-assigned id */
+    public long getClientID() {
+        return myUser.getClientId();
+    }
+
+    /** ja692 - 12/11/2026: Notify registered UI listeners. */
+    private <T extends IClientEvents> void notifyCallbacks(
+            Class<T> type, Consumer<T> event) {
+
+        for (IClientEvents callback : callbacks) {
+            if (type.isInstance(callback)) {
+                event.accept(type.cast(callback));
+            }
+        }
+    }
+
+    /** ja692 - 12/12/2026 - Request one option without changing the other. */
+    public void sendSetting(PayloadType type, boolean enabled) throws IOException {
+        BoolPayload payload = new BoolPayload();
+        payload.setPayloadType(type);
+        payload.setValue(enabled);
+        sendToServer(payload);
+    }
+
+    private void publishPlayers() { 
+        Map<Long, User> snapshot = new HashMap<>();
+       
+        knownUsers.forEach((id, user) -> {
+            User copy = new User(id,user.getClientName());
+            copy.setReady(user.isReady());
+            copy.setTurnTaken(user.isTurnTaken());
+            copy.setPoints(user.getPoints());
+            copy.setAway(user.isAway());
+            snapshot.put(id, copy);
+        
+
+        });
+        
+        notifyCallbacks(IPlayerEvents.class,
+            listener -> listener.onPlayersUpdated(Map.copyOf(snapshot)));
+    }
+    /** ja692 - 12/11/2026 Connect through the UI. */
+    public boolean connectToServer(String name, String host, int port)
+            throws IOException {
+        if (isConnected() || name == null || name.isBlank()) {
+            return false;
+        }
+
+        if (!connect(host, port)) {
+            return false;
+        }
+
+        sendConnectionData(name.trim());
+        return true;
+    }
+
+    /** ja692 - 12/11/2026 Send chat messages from the UI. */
+    public void sendChat(String text) throws IOException {
+        if (text != null && !text.isBlank()
+                && !processClientCommand(text.trim())) {
+            sendMessage(text);
+        }
+    }
+
+    /** ja692 - 12/11/2026 Disconnect through the UI. */
+    public void disconnectClient() {
+        if (isConnected()) {
+            try {
+                sendDisconnect();
+            } catch (IOException e) {
+                closeServerConnection();
+            }
+        }
+    }
+
+    /** ja692 - 12/11/2026 Remove UI listeners when the window closes. */
+    public Runnable unregisterForClose(IClientEvents... views) {
+        return () -> {
+            for (IClientEvents view : views) {
+                callbacks.remove(view);
+            }
+
+            if (callbacks.isEmpty()) {
+                closeServerConnection();
+            }
+        };
+    }
+
+
 
     private Client() {
         LoggerUtil.INSTANCE.info("Client Created");
     }
+
+    /**
+     * ja692 - 12/11/2026
+     * Returns the local client's assigned ID.
+     */
+    public long getClientId() {
+        return myUser.getClientId();
+    }
+
 
     public boolean isConnected() {
         if (server == null)
@@ -203,13 +325,15 @@ public enum Client {
      * @param action
      * @throws IOException
      */
-    private void sendGuess(String action) throws IOException {
+    //ja692- Allowing guess to be public via the UI
+    // ja692 - 12/12/2026 - Validate against server membership and away status.
+    public void sendGuess(String action) throws IOException {
         String validatedTurnAction = action == null ? "" : action.trim();
 
         if (isLocalValidationEnabled) {
             try {
                 ValidationUtils.requirePhase(currentGamePhase, Phase.IN_PROGRESS);
-                ValidationUtils.requireParticipating(myUser.isReady());
+                ValidationUtils.requireParticipating(participating && !myUser.isAway());
                 ValidationUtils.requireTurnNotTaken(myUser.isTurnTaken());
                 validatedTurnAction = ValidationUtils.requireValidTurnOption(validatedTurnAction);
             } catch (ValidationException e) {
@@ -226,16 +350,17 @@ public enum Client {
 
     /**
      * JA - 11/20/2026
-     * Sends a single  letter to the server, Hangman.
+     * Sends a single  letter to the server, Hangman. Now public for UI
      */
 
-    private void sendLetter(String action) throws IOException {
+    // ja692 - 12/12/2026 - Validate against server membership and away status.
+    public void sendLetter(String action) throws IOException {
         String letter = action == null ? "" : action.trim();
 
         if (isLocalValidationEnabled) {
             try {
                 ValidationUtils.requirePhase(currentGamePhase, Phase.IN_PROGRESS);
-                ValidationUtils.requireParticipating(myUser.isReady());
+                ValidationUtils.requireParticipating(participating && !myUser.isAway());
                 ValidationUtils.requireTurnNotTaken(myUser.isTurnTaken());
                 letter = ValidationUtils.requireValidTurnOption(letter);
 
@@ -259,9 +384,9 @@ public enum Client {
 
 
     /**
-     * Sends a ready-check action to the server.
+     * Sends a ready-check action to the server. Now public ja692, 12/11/26
      */
-    private void sendReady() throws IOException {
+    public void sendReady() throws IOException {
         if (isLocalValidationEnabled) {
             try {
                 ValidationUtils.requirePhaseAtMost(currentGamePhase, Phase.READY);
@@ -278,16 +403,28 @@ public enum Client {
     }
 
     /**
+     * ja692 - 12/11/2026
+     * Sends an away status request to the server.
+     */
+    public void sendAway(boolean away) throws IOException {
+        BoolPayload payload = new BoolPayload();
+        payload.setPayloadType(PayloadType.AWAY);
+        payload.setValue(away);
+        sendToServer(payload);
+    }
+
+    /**
      * Sends a turn action to the server.
      */
     @Deprecated
+    // ja692 - 12/12/2026 - Validate against server membership and away status.
     private void sendTurn(String action) throws IOException {
         String validatedTurnAction = action == null ? "" : action.trim();
 
         if (isLocalValidationEnabled) {
             try {
                 ValidationUtils.requirePhase(currentGamePhase, Phase.IN_PROGRESS);
-                ValidationUtils.requireParticipating(myUser.isReady());
+                ValidationUtils.requireParticipating(participating && !myUser.isAway());
                 ValidationUtils.requireTurnNotTaken(myUser.isTurnTaken());
                 validatedTurnAction = ValidationUtils.requireValidTurnOption(validatedTurnAction);
             } catch (ValidationException e) {
@@ -418,6 +555,12 @@ public enum Client {
             LoggerUtil.INSTANCE.warning("Received invalid payload: " + payload);
             return;
         }
+
+        
+        if (payload != null && (payload.getPayloadType() == PayloadType.POINTS)) {
+            LoggerUtil.INSTANCE.info("Received gameplay payload: " + payload);
+        }
+
         switch (payload.getPayloadType()) {
             case CLIENT_ID:
                 // server is assigning this client an id; create myUser object
@@ -453,9 +596,74 @@ public enum Client {
             case POINTS:
                 processPoints(payload);
                 break;
+            case HANGMAN_STATE:
+                processHangmanState(payload);
+                break;
+            case TIMER_SYNC:
+                processTimerSync(payload);
+                break;
+            case PLAYER_AWAY_STATUS:
+                processAwayStatus(payload);
+                break;
             default:
                 LoggerUtil.INSTANCE.warning("Received unhandled payload type: " + payload.getPayloadType());
         }
+        // ja692 - 12/11/2026 Refresh the UI after player updates.
+        switch (payload.getPayloadType()) {
+            case CLIENT_ID, SERVER_JOIN, SERVER_SYNC, SERVER_LEAVE,
+                PLAYER_READY_STATUS, PLAYER_TURN_STATUS, POINTS:
+                publishPlayers();
+
+                break;
+            default:
+                break;
+        }
+
+    }
+    
+    /**
+     * ja692 - 12/11/2026
+     * Updates the UI countdown from server replies.
+     */
+    private void processTimerSync(Payload payload) {
+        try {
+            int remainingMillis = Integer.parseInt(
+                    payload.getMessage());
+
+            notifyCallbacks(IGameTimerEvents.class,
+                listener -> listener.onTimerChanged(
+                    remainingMillis));
+
+        } catch (NumberFormatException e) {
+            LoggerUtil.INSTANCE.warning("Invalid timer value.");
+        }
+    }
+
+    /**
+     * ja692 - 12/11/2026
+     * Processes accepted Hangman state and current turn.
+     */
+    // ja692 - 12/12/2026 - Use the server roster for local command checks.
+    private void processHangmanState(Payload payload) {
+
+        if (!(payload instanceof HangmanPayload)) {
+            return;
+        }
+
+        HangmanPayload state = (HangmanPayload) payload;
+        participating = state.getTurnOrder().contains(myUser.getClientId());
+
+        notifyCallbacks(IHangmanEvents.class,
+            listener -> listener.onHangmanStateUpdated(state));
+
+        long id = state.getCurrentTurnId();
+        User player = knownUsers.get(id);
+
+        String name = player == null
+                ? "none" : player.getDisplayName();
+
+        notifyCallbacks(IGameFlowEvents.class,
+            listener -> listener.onCurrentTurnUpdated(id, name));
     }
 
     // Start region for process*() methods ===================================
@@ -522,6 +730,21 @@ public enum Client {
         // bp.getValue()),
         // Color.PURPLE));
     }
+    /**
+     * ja692 - 12/12/2026
+     * Receives accepted away status from the server.
+     */
+    private void processAwayStatus(Payload payload) {
+        if (payload instanceof BoolPayload bp) {
+
+            User user = knownUsers.get(bp.getClientId());
+
+            if (user != null) {
+                user.setAway(bp.getValue());
+                publishPlayers();
+            }
+        }
+    }
 
     private void processReadyStatus(Payload payload) {
         if (!(payload instanceof BoolPayload)) {
@@ -560,6 +783,11 @@ public enum Client {
         try {
             currentGamePhase = Phase.valueOf(phaseValue.trim().toUpperCase());
             LoggerUtil.INSTANCE.info(TextFX.colorize("[Game] Phase: " + currentGamePhase, Color.YELLOW));
+            
+            // ja692 - 12/11/2026 Synchronize the current game phase.
+            Phase acceptedPhase = currentGamePhase;
+            notifyCallbacks(IGameFlowEvents.class,
+                listener -> listener.onGamePhaseUpdated(acceptedPhase));
         } catch (IllegalArgumentException e) {
             LoggerUtil.INSTANCE.warning("Received unknown game phase: " + phaseValue);
         }
@@ -587,6 +815,12 @@ public enum Client {
         if (message == null) {
             return;
         }
+        // ja692 - 12/11/2026 Separate game events from regular chat.
+        boolean gameMessage = message.startsWith("[Game]")
+                || message.startsWith("Server: [Game]");
+
+        notifyCallbacks(IMessageEvents.class,
+                listener -> listener.onMessage(message, !gameMessage));
 
         // JA - Display Hangman messages without timestamps
         if (message.contains("[Game]")) {
@@ -663,6 +897,10 @@ public enum Client {
         // add to known users cache
         knownUsers.put(assignedId, myUser);
         LoggerUtil.INSTANCE.info(TextFX.colorize("Connected", Color.GREEN));
+        
+        // ja692 - 12/11/2026: Notify the UI of a successful connection.
+        notifyCallbacks(IConnectionEvents.class,
+                listener -> listener.onConnectionChanged(true, clientName));
     }
     // End region for process*() methods ===================================
 
@@ -694,9 +932,12 @@ public enum Client {
         LoggerUtil.INSTANCE.info("Client terminated");
     }
 
+    // ja692 - 12/12/2026 - Forget participation when leaving the server.
     private void closeServerConnection() {
+        boolean wasAccepted = myUser.getClientId() != Constants.DEFAULT_CLIENT_ID;
         knownUsers.clear();
         myUser.reset();
+        participating = false;
         currentGamePhase = Phase.INACTIVE;
         try {
             if (out != null) {
@@ -722,6 +963,14 @@ public enum Client {
             }
         } catch (IOException e) {
             e.printStackTrace();
+        }
+        // ja692 - 12/11/2026: Reset UI after disconnection.
+        if (wasAccepted) {
+            publishPlayers();
+            notifyCallbacks(IGameFlowEvents.class,
+                    listener -> listener.onGamePhaseUpdated(Phase.INACTIVE));
+            notifyCallbacks(IConnectionEvents.class,
+                    listener -> listener.onConnectionChanged(false, ""));
         }
     }
 

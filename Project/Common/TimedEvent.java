@@ -12,14 +12,15 @@ import java.util.function.Consumer;
  * Formerly called Countdown.
  */
 public class TimedEvent {
-    private int secondsRemaining;
-    private Runnable expireCallback = null;
-    private Consumer<Integer> tickCallback = null;
+    private volatile int secondsRemaining;
+    private volatile Runnable expireCallback = null;
+    private volatile Consumer<Integer> tickCallback = null;
     private final Timer timer;
 
     /**
      * Create a TimedEvent to trigger the passed callback after a set duration.
      */
+    // ja692 - 12/12/2026 - Publish countdown and callback changes between timer and server threads.
     public TimedEvent(int durationInSeconds, Runnable callback) {
         this(durationInSeconds);
         this.expireCallback = callback;
@@ -37,14 +38,17 @@ public class TimedEvent {
             @Override
             public void run() {
                 secondsRemaining--;
-                if (tickCallback != null) {
-                    tickCallback.accept(secondsRemaining);
+                // ja692 - 12/12/2026 - Cancellation can clear either callback while run executes.
+                Consumer<Integer> tick = tickCallback;
+                if (tick != null) {
+                    tick.accept(secondsRemaining);
                 }
                 if (secondsRemaining <= 0) {
                     timer.cancel();
                     secondsRemaining = 0;
-                    if (expireCallback != null) {
-                        expireCallback.run();
+                    Runnable expire = expireCallback;
+                    if (expire != null) {
+                        expire.run();
                     }
                 }
             }
