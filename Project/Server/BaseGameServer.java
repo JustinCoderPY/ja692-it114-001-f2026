@@ -18,13 +18,14 @@ public abstract class BaseGameServer {
     // Cached active player set; keep in sync with ready join/leave transitions.
     protected final ConcurrentHashMap<Long, ServerThread> activePlayers = new ConcurrentHashMap<>();
 
+    // ja692 - 12/12/2026 - Handle each departure once using actual membership.
     public void onClientRemoved(ServerThread client) {
         if (client == null) {
             return;
         }
         boolean wasActive = activePlayers.remove(client.getClientId()) != null;
         LoggerUtil.INSTANCE.info("[GameServer] Client removed: " + client.getDisplayName());
-        if (wasActive || client.isReady()) {
+        if (wasActive) {
             onPlayerLeft(client);
         }
     }

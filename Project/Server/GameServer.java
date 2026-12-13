@@ -11,6 +11,9 @@ import java.util.Set;
 import java.util.Collections;
 
 import Project.Common.Constants;
+import Project.Common.BoolPayload;
+import Project.Common.PayloadType;
+import Project.Common.HangmanPayload;
 import Project.Common.LoggerUtil;
 import Project.Common.Phase;
 import Project.Common.TimedEvent;
@@ -51,8 +54,35 @@ public class GameServer extends BaseGameServer {
     private static final int MAX_TRIES = 6; 
     private boolean wordFinished = false; 
 
-    /** JA- 11/19/26: Loads Hangman words based on the word.txt file */
+    // ja692 - 12/12/2026 - Session options default to normal play.
+    // ja692 - 12/12/2026 - Observers may opt back in by marking ready.
+    private final Set<Long> spectators = new HashSet<>();
+    private long creatorId = Constants.DEFAULT_CLIENT_ID;
+    private boolean hardMode;
+    private boolean removeStrike;
 
+    /** ja692 - 12/12/2026 - Separate observers while a session exists. */
+    // ja692 - 12/12/2026 - Distinguish observers from lobby players still deciding.
+    protected boolean isSpectator(ServerThread client) {
+        return phase != Phase.INACTIVE && spectators.contains(client.getClientId());
+    }
+
+    /** ja692 - 12/12/2026 - Only the creator may edit a pending game. */
+    protected void handleSetting(ServerThread sender, BoolPayload setting) {
+        if (phase != Phase.READY || !isActivePlayer(sender) || sender.getClientId() != creatorId) {
+            unicastGameMessage(sender, "Only the creator can change settings during ready check.");
+            unicastHangmanState(sender);
+            return;
+        }
+        if (setting.getPayloadType() == PayloadType.HARD_MODE) {
+            hardMode = setting.getValue();
+        } else if (setting.getPayloadType() == PayloadType.REMOVE_STRIKE) {
+            removeStrike = setting.getValue();
+        }
+        broadcastHangmanState();
+    }
+
+    /** JA- 11/19/26: Loads Hangman words based on the word.txt file */
     private void loadWords() {
         words.clear();
 
@@ -77,17 +107,39 @@ public class GameServer extends BaseGameServer {
     }
 
     // start region for lifecycle hook implementations
+    // ja692 - 12/12/2026 - Late observers do not delay the running ready check.
     @Override
     protected void onSpectatorJoined(ServerThread client) {
         if (client == null) {
             return;
         }
+        // ja692 - 12/12/2026: Sync availability to new clients.
+        for (ServerThread player :
+                Server.INSTANCE.getConnectedClientsSnapshot()) {
+
+            Server.INSTANCE.unicast(client,
+                target -> target.sendAwayStatus(
+                    player.getClientId(), player.isAway()));
+        }
+
         if (phase == Phase.INACTIVE) {
             return; // nothing to sync if the session isn't active
         }
         LoggerUtil.INSTANCE.info("[GameServer] Spectator joined: " + client.getDisplayName());
+        spectators.add(client.getClientId());
+        broadcastHangmanState();
         unicastGameMessage(client, "Joined as spectator. Current active players: " + getActivePlayerCount());
         unicastGameStateToJoiner(client);
+    }
+
+    /** ja692 - 12/12/2026 - Recheck even when a waiting client leaves. */
+    @Override
+    public void onClientRemoved(ServerThread client) {
+        if (client != null) {
+            spectators.remove(client.getClientId());
+            super.onClientRemoved(client);
+            checkReadyStatus(false);
+        }
     }
 
     @Override
@@ -108,6 +160,7 @@ public class GameServer extends BaseGameServer {
         broadcastGameMessage("Active players: " + getActivePlayerCount());
     }
 
+    // ja692 - 12/12/2026 - Transfer ownership and advance a disconnected turn immediately.
     @Override
     protected void onPlayerLeft(ServerThread client) {
         if (client == null) {
@@ -115,6 +168,7 @@ public class GameServer extends BaseGameServer {
         }
 
         LoggerUtil.INSTANCE.info("[GameServer] Player left: " + client.getDisplayName());
+        turnOrder.remove(Long.valueOf(client.getClientId()));
         if (getActivePlayerCount() == 0) {
             resetReadyTimer();
             onSessionEnd();
@@ -123,6 +177,15 @@ public class GameServer extends BaseGameServer {
         if (phase == Phase.IN_PROGRESS && getActivePlayerCount() < MIN_PLAYERS_TO_START) {
             broadcastGameMessage("Not enough active players to continue.");
             onSessionEnd();
+            return;
+        }
+        if (creatorId == client.getClientId()) {
+            creatorId = turnOrder.get(0);
+        }
+        if (currentTurnPlayerId != null && currentTurnPlayerId == client.getClientId()) {
+            onTurnEnd();
+        } else {
+            broadcastHangmanState();
         }
     }
 
@@ -131,8 +194,17 @@ public class GameServer extends BaseGameServer {
      * Starts a Hangman sessions and gets everything set up for the first word
      */
 
+    // ja692 - 12/12/2026 - Start once per ready check and reset the three-round session.
     @Override
     protected synchronized void onSessionStart() {
+        if (phase != Phase.READY) {
+            return;
+        }
+        for (ServerThread client : Server.INSTANCE.getConnectedClientsSnapshot()) {
+            if (!isActivePlayer(client)) {
+                spectators.add(client.getClientId());
+            }
+        }
         LoggerUtil.INSTANCE.info("[GameServer] onSessionStart() start");
         resetReadyTimer();
         roundNumber = 0;
@@ -171,7 +243,7 @@ public class GameServer extends BaseGameServer {
         Collections.sort(turnOrder);
         Collections.shuffle(turnOrder);
 
-        broadcastGameMessage("PLayer turn order has been selected");
+        broadcastGameMessage("Player turn order has been selected");
         
         LoggerUtil.INSTANCE.info("[GameServer] onSessionStart() end");
         onRoundStart();
@@ -182,8 +254,12 @@ public class GameServer extends BaseGameServer {
      * Starts a new Hangman round and resets player turns.
      */
 
+    // ja692 - 12/12/2026 - Count a round only when entering play from ready or evaluation.
     @Override
     protected synchronized void onRoundStart() {
+        if (phase != Phase.READY && phase != Phase.EVALUATION) {
+            return;
+        }
         LoggerUtil.INSTANCE.info("[GameServer] onRoundStart() start");
         resetRoundTimer();
         phase = Phase.IN_PROGRESS; // toggle from READY or EVALUATION
@@ -217,6 +293,7 @@ public class GameServer extends BaseGameServer {
      * Starts next turn for Player when playing Hangman
      */
 
+    // ja692 - 12/12/2026 - Pause without consuming rounds when everyone is away.
     @Override
     protected synchronized void onTurnStart() {
         LoggerUtil.INSTANCE.info("[GameServer] onTurnStart() start");
@@ -227,8 +304,26 @@ public class GameServer extends BaseGameServer {
         }
 
         //JA- 11/19/26 -Sees player who has not taken turn yet
+        if (getActivePlayers().stream().allMatch(ServerThread::isAway)) {
+            broadcastGameMessage("All players away. Waiting for a return.");
+            broadcastHangmanState();
+            return;
+        }
         for (Long playerId : turnOrder) {
             ServerThread player = activePlayers.get(playerId);
+            // ja692 - 12/12/2026: Skip away players.
+            if (player != null && player.isAway()
+                    && !player.isTurnTaken()) {
+
+                player.setTurnTaken(true);
+
+                broadcastTurnStatus(player.getClientId(), true);
+
+                broadcastGameMessage(
+                    player.getDisplayName() + " is away. Turn skipped.");
+
+                continue;
+            }
 
             if ( player != null && !player.isTurnTaken()) {
                 currentTurnPlayerId = player.getClientId();
@@ -238,7 +333,8 @@ public class GameServer extends BaseGameServer {
                 }
 
                 broadcastGameMessage("It's " + player.getDisplayName() + "'s turn to guess a letter.");
-                broadcastGameMessage("USer /letter <letter> or /guess <word> to see if you can guess the word.");
+                broadcastGameMessage("Use /letter <letter> or /guess <word> to see if you can guess the word.");
+                broadcastHangmanState();
                 startTurnTimer();
 
                 LoggerUtil.INSTANCE.info("[GameServer] onTurnStart() end");
@@ -258,6 +354,7 @@ public class GameServer extends BaseGameServer {
             return;
         }
 
+        broadcastHangmanState();
         resetTurnTimer();
 
         //JA- 11/19/26 - Sees who is the last player whose turn just ended
@@ -329,6 +426,8 @@ public class GameServer extends BaseGameServer {
             return Long.compare(p1.getClientId(), p2.getClientId());
         });
 
+        broadcastScoreboard("Round " + roundNumber + " Results", players);
+
         broadcastGameMessage("-----Scoreboard-----");
 
         for (ServerThread player : players) {
@@ -348,8 +447,13 @@ public class GameServer extends BaseGameServer {
 
     }
 
+    // ja692 - 12/12/2026 - Clear options and private state after posting final standings.
+    // ja692 - 12/12/2026 - Clear an expired ready check without declaring winners.
     @Override
     protected synchronized void onSessionEnd() {
+        if (phase == Phase.INACTIVE) {
+            return;
+        }
         LoggerUtil.INSTANCE.info("[GameServer] onSessionEnd() start");
         resetReadyTimer();
         resetTurnTimer();
@@ -360,8 +464,53 @@ public class GameServer extends BaseGameServer {
         phase = Phase.INACTIVE;
 
         List<ServerThread> snapshot = new ArrayList<>(getActivePlayers());
-        // find user with highest score; they're the winner (uses stream api)
-        snapshot.sort((p1, p2) -> Integer.compare(p2.getPoints(), p1.getPoints()));
+        // ja692 - 12/11/2026: Break score ties consistently by ID.
+        if (roundNumber > 0) {
+            publishFinalResults(snapshot);
+        }
+
+        hardMode = false;
+        removeStrike = false;
+        creatorId = Constants.DEFAULT_CLIENT_ID;
+        hiddenWord = "";
+        visibleWord = "";
+        guessedLetters.clear();
+        tries = 0;
+        turnOrder.clear();
+        roundNumber = 0; 
+
+        // reset player data and sync changes to clients before clearing active players,
+        // so that clients have a chance to update any relevant UI (like ready status)
+        // before being removed from the session
+        for (ServerThread player : snapshot) {
+            player.resetGameState();
+        }
+        // default client id is used as a reset trigger, no need to individually sync
+        // resets for each property
+        broadcastReadyStatus(Constants.DEFAULT_CLIENT_ID, false);
+        clearActivePlayers();
+
+        broadcastCurrentPhase();
+        // ja692 - 12/11/2026: Reset the Hangman display after a session.
+        broadcastHangmanState();
+
+        broadcastGameMessage("Type /ready to join the next session.");
+        LoggerUtil.INSTANCE.info("[GameServer] onSessionEnd() end");
+    }
+
+    /** ja692 - 12/12/2026 - Only games that entered play have final standings. */
+    private void publishFinalResults(List<ServerThread> snapshot) {
+        snapshot.sort((p1, p2) -> {
+            int result = Integer.compare(p2.getPoints(), p1.getPoints());
+
+            if (result != 0) {
+                return result;
+            }
+
+            return Long.compare(p1.getClientId(), p2.getClientId());
+        });
+
+        broadcastScoreboard("FINAL RESULTS", snapshot);
 
         broadcastGameMessage("~~~~~ Final RESULTS ~~~~~");
         for (ServerThread player : snapshot) {
@@ -391,32 +540,13 @@ public class GameServer extends BaseGameServer {
         }
 
         //JA 11/20/26
-        hiddenWord = "";
-        visibleWord = "";
-        guessedLetters.clear();
-        tries = 0;
-        turnOrder.clear();
-        roundNumber = 0; 
-
-        // reset player data and sync changes to clients before clearing active players,
-        // so that clients have a chance to update any relevant UI (like ready status)
-        // before being removed from the session
-        for (ServerThread player : snapshot) {
-            player.resetGameState();
-        }
-        // default client id is used as a reset trigger, no need to individually sync
-        // resets for each property
-        broadcastReadyStatus(Constants.DEFAULT_CLIENT_ID, false);
-        clearActivePlayers();
-
-        broadcastCurrentPhase();
-        broadcastGameMessage("Session ended. Type /ready to join the next session.");
-        LoggerUtil.INSTANCE.info("[GameServer] onSessionEnd() end");
     }
     // end region for lifecycle hook implementations
 
     // Start region for timer handlers ===================================
 
+    // ja692 - 12/12/2026 - Serialize expiry with client actions and ignore replaced timers.
+    // ja692 - 12/12/2026 - Start the shared ready countdown once for the lobby.
     private synchronized void startReadyTimer(boolean resetOnTry) {
         if (phase != Phase.READY) {
             return;
@@ -425,17 +555,28 @@ public class GameServer extends BaseGameServer {
             resetReadyTimer();
         }
         if (readyTimer == null) {
-            readyTimer = new TimedEvent(READY_SECONDS, this::checkReadyStatus);
+            TimedEvent event = new TimedEvent(READY_SECONDS);
+            readyTimer = event;
+            event.setExpireCallback(() -> {
+                synchronized (Server.INSTANCE) {
+                    if (readyTimer == event && phase == Phase.READY) {
+                        checkReadyStatus(true);
+                    }
+                }
+            });
+            Server.INSTANCE.sendOrDisconnect(client -> client.sendTimer(READY_SECONDS * 1000));
             readyTimer.setTickCallback(time -> LoggerUtil.INSTANCE.info("[GameServer] Ready timer: " + time));
             broadcastGameMessage(
                     "Ready check started. Session begins in " + READY_SECONDS + "s if enough players are ready.");
         }
     }
 
+    // ja692 - 12/12/2026 - Clear the ready display before starting the turn clock.
     private synchronized void resetReadyTimer() {
         if (readyTimer != null) {
             readyTimer.cancel();
             readyTimer = null;
+            Server.INSTANCE.sendOrDisconnect(client -> client.sendTimer(0));
         }
     }
 
@@ -451,26 +592,66 @@ public class GameServer extends BaseGameServer {
         }
     }
 
+    /**
+     * ja692 - 12/11/2026
+     * Starts the turn timer and synchronizes the client countdown.
+     */
+    // ja692 - 12/12/2026 - Serialize expiry with client actions and ignore replaced timers.
+    // ja692 - 12/12/2026 - Only the current timer can expire a live turn.
     private synchronized void startTurnTimer() {
-        turnTimer = new TimedEvent(TURN_SECONDS, this::onTurnEnd);
-        turnTimer.setTickCallback(time -> LoggerUtil.INSTANCE.info("[GameServer] Turn timer: " + time));
+        TimedEvent event = new TimedEvent(TURN_SECONDS);
+        turnTimer = event;
+        event.setExpireCallback(() -> {
+            synchronized (Server.INSTANCE) {
+                if (turnTimer == event && phase == Phase.IN_PROGRESS) {
+                    onTurnEnd();
+                }
+            }
+        });
+
+        turnTimer.setTickCallback(time ->
+            LoggerUtil.INSTANCE.info(
+                "[GameServer] Turn timer: " + time));
+
+        Server.INSTANCE.sendOrDisconnect(
+            client -> client.sendTimer(TURN_SECONDS * 1000));
     }
 
+    /**
+     * ja692 - 12/11/2026
+     * Cancels the turn timer and clears the UI countdown.
+     */
     private synchronized void resetTurnTimer() {
         if (turnTimer != null) {
             turnTimer.cancel();
             turnTimer = null;
+
+            Server.INSTANCE.sendOrDisconnect(
+                client -> client.sendTimer(0));
         }
     }
 
     // End region for timer handlers ===================================
-    private synchronized void checkReadyStatus() {
+    /** ja692 - 12/12/2026 - Start early on unanimous readiness or use the expiry minimum. */
+    private synchronized void checkReadyStatus(boolean expired) {
         if (phase != Phase.READY) {
             return;
         }
-        if (getActivePlayerCount() >= MIN_PLAYERS_TO_START) {
+        int ready = 0;
+        boolean waiting = false;
+        for (ServerThread client : Server.INSTANCE.getConnectedClientsSnapshot()) {
+            if (client.isAway() || isSpectator(client)) {
+                continue;
+            }
+            if (isActivePlayer(client)) {
+                ready++;
+            } else {
+                waiting = true;
+            }
+        }
+        if (ready >= MIN_PLAYERS_TO_START && (expired || !waiting)) {
             onSessionStart();
-        } else {
+        } else if (expired) {
             broadcastGameMessage("Ready check expired: not enough ready players.");
             onSessionEnd();
         }
@@ -478,7 +659,13 @@ public class GameServer extends BaseGameServer {
 
     // start region for handle*() methods called by Server
 
+    // ja692 - 12/12/2026 - Check eligibility and reward a solution without announcing the answer.
     protected void handleGuess(ServerThread sender, String letter) {
+        if (sender.isAway()) {
+            unicastGameMessage(sender,
+                "You must return before guessing.");
+            return;
+        }
         try {
             ValidationUtils.requireParticipating(isActivePlayer(sender));
             ValidationUtils.requirePhase(phase, Phase.IN_PROGRESS);
@@ -495,7 +682,12 @@ public class GameServer extends BaseGameServer {
             }
 
             //JA 11/20/26- Counts to see what letters are hidden still & rewards per find + bonus
-            if(word.equals(hiddenWord)) {
+            if (word.length() < 2 && hiddenWord.length() > 1) {
+                unicastGameMessage(sender, "Use the letter grid for one letter.");
+                return;
+            }
+            if (word.equals(hiddenWord)) {
+                rewardCorrectGuess();
                 int missingLetters = 0; 
 
                 for (int i = 0; i < visibleWord.length(); i++) {
@@ -509,25 +701,21 @@ public class GameServer extends BaseGameServer {
                 sender.setPoints(sender.getPoints() + pointsEarned);
                 broadcastPlayerPoints(sender); 
 
-                visibleWord = hiddenWord;
+                // A solved word ends this turn without copying the secret into player state.
                 wordFinished = true;
 
-                broadcastGameMessage(sender.getDisplayName() + " has found the word : " + hiddenWord);
-                broadcastGameMessage("Points earned: " + pointsEarned);
-                broadcastGameMessage("The word was: " + visibleWord);
-
+                broadcastGameMessage(sender.getDisplayName() + " solved the word for " + pointsEarned + " points.");
             } else { 
                 //JA 11/20/26 - Getting wrong letter gets you a retry + a warning
 
                 tries++; 
 
-                broadcastGameMessage(sender.getDisplayName() + " guessed " + word + " incorrectly... shame on you.");
+                broadcastGameMessage(sender.getDisplayName() + " guessed " + word + " incorrectly. 0 points.");
                 broadcastGameMessage("Attempts: " + tries + "/" + MAX_TRIES);
 
                 if (tries >= MAX_TRIES) { 
                     wordFinished = true;
                     broadcastGameMessage("You ran out of tries... no more.");
-                    broadcastGameMessage("The word was: " + hiddenWord);
 
                 }
             }
@@ -539,6 +727,9 @@ public class GameServer extends BaseGameServer {
             LoggerUtil.INSTANCE.warning("[GameServer] " + e.getMessage());
             unicastGameMessage(sender, e.getMessage());
         }
+        // ja692 - 12/12/2026: Prevent guesses while away.
+
+
 
     }
 
@@ -547,7 +738,13 @@ public class GameServer extends BaseGameServer {
      * Checks a letter and updates it.
      */
     
+    // ja692 - 12/12/2026 - Check eligibility and score only newly revealed positions in hard mode.
     protected void handleLetter(ServerThread sender, String letter) { 
+        if (sender.isAway()) {
+            unicastGameMessage(sender,
+                "You must return before guessing.");
+            return;
+        }
         try {
             ValidationUtils.requireParticipating(isActivePlayer(sender));
             ValidationUtils.requirePhase(phase, Phase.IN_PROGRESS);
@@ -563,8 +760,8 @@ public class GameServer extends BaseGameServer {
             char guessedLetter = input.charAt(0);
 
             //JA 11/20/26 - Letters should only be used once, so reject already attempted ones
-            if (guessedLetters.contains(guessedLetter)) {
-                unicastGameMessage(sender, "You already guessed this letter, you bum.");
+            if (!hardMode && guessedLetters.contains(guessedLetter)) {
+                unicastGameMessage(sender, "That letter was already guessed.");
                 return;
             }
 
@@ -582,29 +779,29 @@ public class GameServer extends BaseGameServer {
                 }
             }
 
+            String attempt = hardMode ? "a letter" : "letter '" + guessedLetter + "'";
             if (matches > 0) {
+                rewardCorrectGuess();
                 visibleWord = new String(updatedWord);
                 sender.setPoints(sender.getPoints() + matches);
                 broadcastPlayerPoints(sender);
 
-                broadcastGameMessage(sender.getDisplayName() + " has guessed the letter '" + guessedLetter + "' correctly!");
-                broadcastGameMessage("Found " + matches + " new letter(s)"); 
-                broadcastGameMessage("You earned: " + matches + " points. Well Done!");
-                broadcastGameMessage("The word: " + visibleWord);
-
+                broadcastGameMessage(sender.getDisplayName() + " guessed " + attempt
+                        + " correctly for " + matches + " points.");
                 if (!visibleWord.contains("_")) {
                     wordFinished = true;
-                    broadcastGameMessage("Congrats! You finished the word: " + hiddenWord);
+                    broadcastGameMessage("Word completed!");
                 }
-            } else { 
-                tries++; 
-
-                broadcastGameMessage(sender.getDisplayName() + " guessed " + guessedLetter + " incorrectly, shame... shame.");
+            } else if (hiddenWord.indexOf(guessedLetter) >= 0) {
+                broadcastGameMessage(sender.getDisplayName() + " found no new positions. 0 points.");
+            } else {
+                tries++;
+                broadcastGameMessage(sender.getDisplayName() + " guessed " + attempt + " incorrectly. 0 points.");
                 broadcastGameMessage("Attempts: " + tries + "/" + MAX_TRIES);
 
                 if (tries >= MAX_TRIES) {
                     wordFinished = true;
-                    broadcastGameMessage("The word was: " + hiddenWord + " you ran out you bum.");
+                    broadcastGameMessage("No attempts left for this word.");
                 }
             }
 
@@ -614,6 +811,10 @@ public class GameServer extends BaseGameServer {
             LoggerUtil.INSTANCE.warning("[GameServer] " + e.getMessage());
             unicastGameMessage(sender, e.getMessage());
         }
+        // ja692 - 12/12/2026: Prevent guesses while away.
+
+
+
     }
 
     private void startNewWord() { 
@@ -630,16 +831,56 @@ public class GameServer extends BaseGameServer {
     }
 
     /**
+     * ja692 - 12/12/2026
+     * Updates player availability without removing the player.
+     */
+    // ja692 - 12/12/2026 - Resume the paused game when a participant returns.
+    // ja692 - 12/12/2026 - Reevaluate available players on both away and return.
+    public synchronized void handleAway(
+            ServerThread sender, boolean away) {
+
+        sender.setAway(away);
+
+        Server.INSTANCE.sendOrDisconnect(
+            client -> client.sendAwayStatus(
+                sender.getClientId(), away));
+
+        broadcastGameMessage(sender.getDisplayName()
+                + (away ? " is now away." : " has returned."));
+
+        if (phase == Phase.READY) {
+            checkReadyStatus(false);
+            return;
+        }
+        if (away && phase == Phase.IN_PROGRESS
+                && currentTurnPlayerId != null
+                && currentTurnPlayerId == sender.getClientId()) {
+            onTurnEnd();
+        } else if (!away && phase == Phase.IN_PROGRESS
+                && currentTurnPlayerId == null && isActivePlayer(sender)) {
+            onTurnStart();
+        }
+    }
+
+    /**
      * Handles a player's ready action. Validates the action, registers them as an
      * active player, and starts the ready timer. Sends an error message back to the
      * player on failure.
      */
+    // ja692 - 12/12/2026 - First ready player creates the game. Publish membership immediately.
+    // ja692 - 12/12/2026 - Allow observers to opt in and start when all available players agree.
     public void handleReady(ServerThread sender) {
         try {
             ValidationUtils.requirePhaseAtMost(phase, Phase.READY);
             ValidationUtils.requireNotAlreadyReady(isActivePlayer(sender));
+            if (sender.isAway()) {
+                unicastGameMessage(sender, "Return before marking ready.");
+                return;
+            }
+            spectators.remove(sender.getClientId());
 
             if (phase == Phase.INACTIVE) {
+                creatorId = sender.getClientId();
                 phase = Phase.READY;
                 broadcastCurrentPhase();
             }
@@ -647,12 +888,15 @@ public class GameServer extends BaseGameServer {
             sender.resetGameState();
             sender.setReady(true);
             if (addActivePlayer(sender)) {
+                turnOrder.add(sender.getClientId());
                 onPlayerJoined(sender);
+                broadcastHangmanState();
             }
 
             broadcastReadyStatus(sender.getClientId(), true);
             broadcastGameMessage(sender.getDisplayName() + " is ready. (" + getActivePlayerCount() + " active)");
             startReadyTimer(false);
+            checkReadyStatus(false);
         } catch (ValidationException e) {
             LoggerUtil.INSTANCE.warning("[GameServer] " + e.getMessage());
             unicastGameMessage(sender, e.getMessage());
@@ -664,12 +908,19 @@ public class GameServer extends BaseGameServer {
      * advances the game. Sends an error message back to the player on failure.
      */
     @Deprecated
+    // ja692 - 12/12/2026 - Reject away attempts before validating the current turn.
     public void handleTurn(ServerThread sender, String action) {
+        if (sender.isAway()) {
+            unicastGameMessage(sender,
+                "You must return before guessing.");
+            return;
+        }
         try {
             ValidationUtils.requireParticipating(isActivePlayer(sender));
             ValidationUtils.requirePhase(phase, Phase.IN_PROGRESS);
             ValidationUtils.requireTurnNotTaken(sender.isTurnTaken());
-            String normalizedAction = ValidationUtils.requireValidTurnOption(action);
+            ValidationUtils.requireCurrentPlayer(currentTurnPlayerId, sender.getClientId());
+            ValidationUtils.requireValidTurnOption(action);
 
             // TODO: turn logic would go here, in this example we're just marking that we
             // took a turn
@@ -688,6 +939,39 @@ public class GameServer extends BaseGameServer {
     // end region for handle*() methods called by Server
 
     // start region for helper methods to send data to clients
+
+     /**
+     * ja692 - 12/11/2026
+     * Synchronizes Hangman state with all connected clients.
+     */
+    // ja692 - 12/12/2026 - Build each recipient's state separately.
+    private void broadcastHangmanState() {
+        Server.INSTANCE.sendOrDisconnect(this::sendHangmanState);
+    }
+
+    /** ja692 - 12/12/2026 - Restore accepted state for a single client. */
+    private void unicastHangmanState(ServerThread target) {
+        Server.INSTANCE.unicast(target, this::sendHangmanState);
+    }
+
+    /** ja692 - 12/12/2026 - Omit private answers and hard-mode history at the source. */
+    // ja692 - 12/12/2026 - Include server round limits and observer IDs with the board.
+    private boolean sendHangmanState(ServerThread client) {
+        long turnId = currentTurnPlayerId == null ? Constants.DEFAULT_CLIENT_ID : currentTurnPlayerId;
+        String answer = isSpectator(client) && phase == Phase.IN_PROGRESS ? hiddenWord : "";
+        return client.sendHangmanState(new HangmanPayload(visibleWord, tries,
+                hardMode ? Set.of() : guessedLetters, turnId, turnOrder, creatorId,
+                hardMode, removeStrike, answer, roundNumber, MAX_ROUNDS,
+                phase == Phase.INACTIVE ? Set.of() : spectators));
+    }
+
+    /** ja692 - 12/12/2026 - Reward new matches once per accepted guess. */
+    private void rewardCorrectGuess() {
+        if (removeStrike && tries > 0) {
+            tries--;
+            broadcastGameMessage("One strike removed. Strikes: " + tries + "/" + MAX_TRIES);
+        }
+    }
 
     private void broadcastPointsReset() { // optional reset for specific property, but we'll leverage the READY reset as
                                           // a full reset for simplicity in this example
@@ -717,11 +1001,18 @@ public class GameServer extends BaseGameServer {
      * Sends the current phase plus all existing active players' ready, turn, and
      * points state to a newly joined player.
      */
+    // ja692 - 12/12/2026 - Send the live board through the private state callback.
+    // ja692 - 12/12/2026 - Synchronize the remaining ready or turn countdown.
     private void unicastGameStateToJoiner(ServerThread joiner) {
         if (joiner == null) {
             return;
         }
         unicastCurrentPhase(joiner);
+        TimedEvent timer = phase == Phase.READY ? readyTimer : turnTimer;
+        if (timer != null) {
+            int remainingMillis = timer.getRemainingTime() * 1000;
+            Server.INSTANCE.unicast(joiner, client -> client.sendTimer(remainingMillis));
+        }
 
         List<ServerThread> snapshot = new ArrayList<>(getActivePlayers());
         
@@ -739,7 +1030,7 @@ public class GameServer extends BaseGameServer {
         if (phase == Phase.IN_PROGRESS || phase == Phase.EVALUATION) {
             unicastGameMessage(joiner, "===== Current GamePlay =====");
             unicastGameMessage(joiner, "Round: " + roundNumber + "/" + MAX_ROUNDS);
-            unicastGameMessage(joiner, "Word: " + visibleWord);
+            // The board is sent separately, without logging letter history.
             unicastGameMessage(joiner, "Attempts: " + tries + "/" + MAX_TRIES);
         }
 
@@ -749,6 +1040,9 @@ public class GameServer extends BaseGameServer {
                 unicastGameMessage(joiner, "Current turn: " + currentPlayer.getDisplayName());
             }
         }
+
+        // ja692 - 12/11/2026: Send the current Hangman display to late joiners.
+        unicastHangmanState(joiner);
 
         unicastGameMessage(joiner, "You are spectating the game.");
         unicastGameMessage(joiner, "============================");
@@ -782,6 +1076,44 @@ public class GameServer extends BaseGameServer {
     /** Sends a player's turn-taken status to a single client. */
     private void unicastTurnStatus(ServerThread target, long clientId, boolean hasTakenTurn) {
         Server.INSTANCE.unicast(target, serverThread -> serverThread.sendTurnStatus(clientId, hasTakenTurn));
+    }
+
+    /**
+     * ja692 - 12/11/2026
+     * Sends ranked scores and leaders to the scoreboard panel.
+     */
+    private void broadcastScoreboard(String title,
+            List<ServerThread> players) {
+
+        StringBuilder results = new StringBuilder(title + "\n");
+
+        if (!players.isEmpty()) {
+            int highest = players.get(0).getPoints();
+            List<String> leaders = new ArrayList<>();
+
+            for (ServerThread player : players) {
+                if (player.getPoints() == highest) {
+                    leaders.add(player.getDisplayName());
+                }
+            }
+
+            results.append("Leader(s): ")
+                .append(String.join(", ", leaders))
+                .append("\n\n");
+        }
+
+        int rank = 1;
+
+        for (ServerThread player : players) {
+            results.append(rank++)
+                .append(". ")
+                .append(player.getDisplayName())
+                .append(": ")
+                .append(player.getPoints())
+                .append(" points\n");
+        }
+
+        broadcastGameMessage("[Scoreboard] " + results);
     }
 
     /** Sends a game message to all connected clients. */

@@ -127,6 +127,29 @@ public enum Server {
     }
 
     /**
+     * ja692 - 12/12/2026
+     * Passes the player's away request to the game server.
+     */
+    protected synchronized void handleAway(ServerThread sender, boolean away) {
+        if (!isGameServerActive()) {
+            return;
+        }
+
+        try {
+            gameServer.handleAway(sender, away);
+        } catch (Exception e) {
+            LoggerUtil.INSTANCE.severe("Game server handleAway failed", e);
+        }
+    }
+
+    // ja692 - 12/12/2026 - Route a ready option with the actual sender.
+    protected synchronized void handleSetting(ServerThread sender, Project.Common.BoolPayload setting) {
+        if (isGameServerActive()) {
+            gameServer.handleSetting(sender, setting);
+        }
+    }
+
+    /**
      * Passes user's intent to join the game session to the game session
      */
     protected synchronized void handleReady(ServerThread sender) {
@@ -200,20 +223,21 @@ public enum Server {
     /**
      * Sends a message to all connected clients.
      */
+    // ja692 - 12/12/2026 - Keep spectator replies in their own chat, including the sender.
+    // ja692 - 12/12/2026 - Keep waiting lobby players outside observer chat.
     protected synchronized void broadcast(ServerThread sender, String message) {
 
         if (isolateNonParticipantMessages
                 && sender != null
                 && isGameServerActive()
-                && !gameServer.isActivePlayer(sender)) {
+                && gameServer.isSpectator(sender)) {
             // Non-participant chat is multicast to other non-participants only.
             // Used to prevent non-participants from spoiling a game
             List<ServerThread> nonParticipants = getConnectedClientsSnapshot().stream()
-                    .filter(client -> client.getClientId() != sender.getClientId())
-                    .filter(client -> !gameServer.isActivePlayer(client))
+                    .filter(gameServer::isSpectator)
                     .collect(Collectors.toList());
 
-            baseServer.multicastMessage(sender, message, nonParticipants);
+            baseServer.multicastMessage(sender, "[Spectators] " + message, nonParticipants);
             return;
         }
 

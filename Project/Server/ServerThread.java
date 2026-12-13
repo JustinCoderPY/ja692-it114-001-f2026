@@ -12,6 +12,8 @@ import Project.Common.PointsPayload;
 import Project.Common.Payload;
 import Project.Common.PayloadType;
 import Project.Common.LoggerUtil;
+import Project.Common.HangmanPayload;
+
 
 /**
  * Server-side handler for one connected client.
@@ -48,10 +50,27 @@ public class ServerThread extends BaseServerThread {
     /**
      * Routes incoming text to a command handler or broadcasts it as a chat message.
      */
+    // ja692 - 12/12/2026 - Accept settings only from initialized connections.
     @Override
     protected void processPayload(Payload incoming) {
 
+        //JA - 11/23/26- Shows logs of hangman
+        if (incoming != null && (incoming.getPayloadType() == PayloadType.LETTER || incoming.getPayloadType() == PayloadType.GUESS)) {
+            info("Received gameplay payload: " + incoming);
+        }
+
+
+        if (getClientId() == Constants.DEFAULT_CLIENT_ID
+                && incoming.getPayloadType() != PayloadType.CLIENT_CONNECT) {
+            return;
+        }
         switch (incoming.getPayloadType()) {
+            case HARD_MODE:
+            case REMOVE_STRIKE:
+                if (incoming instanceof BoolPayload setting) {
+                    Server.INSTANCE.handleSetting(this, setting);
+                }
+                break;
             case CLIENT_CONNECT:
                 processClientConnect(incoming);
                 break;
@@ -75,6 +94,11 @@ public class ServerThread extends BaseServerThread {
                 break;
             case LETTER:
                 processLetter(incoming);
+                break;
+            case AWAY: 
+                if (incoming instanceof BoolPayload bp) {
+                    Server.INSTANCE.handleAway(this, bp.getValue());
+                }
                 break;
             default:
                 info("Received unsupported payload type: " + incoming.getPayloadType());
@@ -141,7 +165,29 @@ public class ServerThread extends BaseServerThread {
     // End region for process*() methods ===================================
 
     // Start region for send*() methods ===================================
+    
+     /**
+     * ja692 - 12/11/2026
+     * Sends the remaining countdown time to the client.
+     */
+    protected boolean sendTimer(int remainingMillis) {
+        Payload payload = new Payload();
+        payload.setPayloadType(PayloadType.TIMER_SYNC);
+        payload.setMessage(String.valueOf(remainingMillis));
 
+        return sendToClient(payload);
+    }
+
+
+    /**
+     * ja692 - 12/11/2026
+     * Sends the current Hangman state to a client.
+     */
+    // ja692 - 12/12/2026 - Send the view prepared for this connection.
+    protected boolean sendHangmanState(HangmanPayload payload) {
+        return sendToClient(payload);
+    }
+  
     protected boolean sendPlayerPoints(long clientId, int points) {
         PointsPayload payload = new PointsPayload();
         payload.setPayloadType(PayloadType.POINTS);
@@ -157,6 +203,18 @@ public class ServerThread extends BaseServerThread {
         PointsPayload payload = new PointsPayload();
         payload.setPayloadType(PayloadType.GUESS);
         payload.setPoints(guess); // abusing the points field to send the guess back for confirmation
+        return sendToClient(payload);
+    }
+
+    /**
+     * ja692 - 12/12/2026
+     * Synchronizes a player's away status.
+     */
+    protected boolean sendAwayStatus(long clientId, boolean away) {
+        BoolPayload payload = new BoolPayload();
+        payload.setPayloadType(PayloadType.PLAYER_AWAY_STATUS);
+        payload.setClientId(clientId);
+        payload.setValue(away);
         return sendToClient(payload);
     }
 

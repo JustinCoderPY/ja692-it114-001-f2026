@@ -49,6 +49,7 @@ public class BaseServer {
      * Internal disconnect: stops the thread, removes it from the map, and
      * broadcasts a notice.
      */
+    // ja692 - 12/12/2026 - Remove the departed row on all remaining clients.
     protected synchronized void disconnect(ServerThread serverThread) {
         if (!connectedClients.containsKey(serverThread.getClientId())) {
             // already removed (e.g. sendOrDisconnect pruned it during a broadcast)
@@ -59,6 +60,7 @@ public class BaseServer {
         LoggerUtil.INSTANCE
                 .info(TextFX.colorize("Client " + serverThread.getDisplayName() + " disconnected.", Color.RED));
         connectedClients.remove(serverThread.getClientId());
+        broadcastClientStatus(serverThread, false, false);
     }
 
     /**

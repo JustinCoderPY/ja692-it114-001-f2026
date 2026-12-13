@@ -73,6 +73,17 @@ public abstract class BaseServerThread extends Thread {
     public void setReady(boolean ready) {
         this.user.setReady(ready);
     }
+    
+    /** ja692 - 12/12/2026: Returns player availability. */
+    public boolean isAway() {
+        return this.user.isAway();
+    }
+
+    /** ja692 - 12/12/2026: Updates player availability. */
+    public void setAway(boolean away) {
+        this.user.setAway(away);
+    }
+
 
     public boolean isTurnTaken() {
         return this.user.isTurnTaken();

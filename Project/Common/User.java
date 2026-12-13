@@ -5,6 +5,7 @@ public class User {
     private String clientName;
     private boolean ready;
     private boolean turnTaken;
+    private boolean away;
     private int guess = 0;// example user data
     private int points = 0;
 
@@ -92,6 +93,15 @@ public class User {
         this.turnTaken = turnTaken;
     }
 
+    /** ja692 - 12/11/2026: Returns the player's away status. */
+    public boolean isAway() {
+        return away;
+    }
+
+    /** ja692 - 12/11/2026: Updates the player's away status. */
+    public void setAway(boolean away) {
+        this.away = away;
+    }
     public void resetGameState() {
         this.ready = false;
         this.turnTaken = false;
@@ -100,6 +110,7 @@ public class User {
     }
 
     public void reset() {
+        this.away = false;
         this.clientId = Constants.DEFAULT_CLIENT_ID;
         this.clientName = null;
         resetGameState();
